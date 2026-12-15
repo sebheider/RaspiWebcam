@@ -36,6 +36,27 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len(names), 2)
         self.assertEqual((self.service.images / names[0]).read_bytes(), self.camera.frame)
 
+    def test_failed_capture_does_not_publish_partial_file(self):
+        self.camera.frame = b"jpeg"
+        with patch.object(Path, "replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.service.capture()
+        self.assertEqual(list(self.service.images.iterdir()), [])
+
+    def test_scheduler_retries_after_storage_error(self):
+        errors = []
+
+        def wait(_):
+            errors.append(self.service.capture_error)
+            if len(errors) == 2:
+                raise StopIteration
+
+        with patch.object(self.service, "capture", side_effect=[OSError("disk error"), True]), \
+                patch.object(self.service.changed, "wait", side_effect=wait):
+            with self.assertRaises(StopIteration):
+                self.service.schedule()
+        self.assertEqual(errors, ["disk error", None])
+
     def test_video_validates_selection_and_generates_chronological_manifest(self):
         names = ["20260101T000002_000000Z.jpg", "20260101T000001_000000Z.jpg"]
         for name in names:

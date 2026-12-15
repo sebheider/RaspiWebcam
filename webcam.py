@@ -96,6 +96,7 @@ class Service:
         self.lock = threading.Lock()
         self.video_lock = threading.Lock()
         self.video_status = "Noch kein Video erstellt"
+        self.capture_error = None
         self.changed = threading.Event()
         if self.config_path.exists():
             self.config = validate_config(json.loads(self.config_path.read_text(encoding="utf-8")))
@@ -121,7 +122,12 @@ class Service:
         if frame is None:
             return False
         name = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ.jpg")
-        (self.images / name).write_bytes(frame)
+        temporary = self.images / (name + ".tmp")
+        try:
+            temporary.write_bytes(frame)
+            temporary.replace(self.images / name)
+        finally:
+            temporary.unlink(missing_ok=True)
         with self.lock:
             limit = self.config["max_images"]
         for old in self.list_images()[limit:]:
@@ -133,7 +139,11 @@ class Service:
             with self.lock:
                 config = self.config.copy()
             if config["enabled"]:
-                self.capture()
+                try:
+                    self.capture()
+                    self.capture_error = None
+                except OSError as exc:
+                    self.capture_error = str(exc)
             self.changed.wait(config["interval_seconds"])
             self.changed.clear()
 
@@ -204,7 +214,7 @@ def handler_for(service):
             if path == "/api/status":
                 with service.lock, service.camera.condition:
                     result = {"config": service.config.copy(), "camera_error": service.camera.error,
-                              "video_status": service.video_status}
+                              "capture_error": service.capture_error, "video_status": service.video_status}
                 self.json_response(result)
             elif path == "/api/images":
                 self.json_response(service.list_images())

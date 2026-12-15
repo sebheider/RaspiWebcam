@@ -20,7 +20,8 @@ async function request(path, data) {
 async function status() {
   try {
     const data = await request("/api/status");
-    $("camera-status").textContent = data.camera_error ? `Kamera: ${data.camera_error}` : "Kamera verbunden";
+    $("camera-status").textContent = data.camera_error ? `Kamera: ${data.camera_error}` :
+      data.capture_error ? `Aufnahme: ${data.capture_error}` : "Kamera verbunden";
     if (cameraUnavailable && !data.camera_error) $("live").src = `/stream.mjpg?t=${Date.now()}`;
     cameraUnavailable = Boolean(data.camera_error);
     $("video-status").textContent = data.video_status;

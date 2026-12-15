@@ -5,6 +5,11 @@ Einzelbildern, chronologischer Historie und Zeitraffer-Export. Der Kameraprozess
 liefert einen gemeinsamen MJPEG-Stream; im Arbeitsspeicher wird nur das neueste
 Bild vorgehalten. Python benötigt keine zusätzlichen Pakete.
 
+## Ansichten
+
+Die Screenshots zeigen die Anwendung ohne angeschlossene Kamera:
+[Desktop](docs/screenshots/desktop.png) · [Mobil](docs/screenshots/mobil.png).
+
 ## Voraussetzungen
 
 - Raspberry Pi mit angeschlossenem Kameramodul und aktuellem Raspberry Pi OS
@@ -75,7 +80,10 @@ bei Bedarf sichern.
 
 Der Kameradienst startet `rpicam-vid` mit 1280 × 720 Pixeln und 5 Bildern/s
 und versucht bei einem Fehler erneut zu starten. Die Statusanzeige meldet
-Kamera- und Exportfehler. Prüfe bei Problemen Kameraverbindung, Berechtigungen,
+Kamera-, Aufnahme- und Exportfehler; bei Speicherfehlern wird die Aufnahme im
+nächsten Intervall erneut versucht. Eine beschädigte Konfigurationsdatei
+verhindert den Start, damit keine unerwarteten Aufnahmen aktiviert werden.
+Prüfe bei Problemen Kameraverbindung, Berechtigungen,
 `rpicam-hello --list-cameras`, `ffmpeg` und den freien Speicherplatz.
 
 ## Entwicklung und Tests
