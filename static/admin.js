@@ -24,19 +24,38 @@ async function request(path, data) {
   return response.json();
 }
 
+// Zustand des Nachtmodus anzeigen: aktiv?, letzte Belichtung, Sensorgrenze.
+function showNight(night) {
+  const parts = [night.active ? "Nacht – Langzeitbelichtung aktiv." : "Tagbetrieb."];
+  if (night.last) {
+    const last = night.last;
+    parts.push(`Letztes Nachtbild ${new Date(last.time).toLocaleString()}: ${last.shutter_seconds} s, ` +
+      `Verstärkung ${last.gain}` + (last.brightness === null ? "" : `, Helligkeit ${last.brightness}`) + ".");
+  }
+  if (night.sensor_limit) parts.push(`Sensor erlaubt höchstens ${night.sensor_limit} s.`);
+  $("night-status").textContent = parts.join(" ");
+}
+
 // Einstellungen und Fehlermeldungen laden. "fill" = Formular neu befüllen
 // (nur beim ersten Laden, damit laufende Eingaben nicht überschrieben werden).
 async function load(fill) {
   try {
     const data = await request("/api/config");
-    $("camera-status").textContent = data.camera_error ? `Kamera: ${data.camera_error}` :
+    $("camera-status").textContent = data.exposure ?
+      `Langzeitbelichtung läuft (${data.exposure.seconds} s), Livebild gesperrt` :
+      data.camera_error ? `Kamera: ${data.camera_error}` :
       data.capture_error ? `Aufnahme: ${data.capture_error}` : "Kamera verbunden";
+    showNight(data.night);
     if (!fill) return;
     const config = data.config;
     $("enabled").checked = config.enabled;
     $("interval").value = config.interval_seconds;
     $("limit").value = config.max_images;
     $("preset-fps").value = config.preset_fps;
+    $("night-mode").checked = config.night_mode;
+    $("night-exposure").value = config.night_max_exposure_seconds;
+    $("night-gain").value = config.night_max_gain;
+    $("night-threshold").value = config.night_threshold;
     for (const name of FEATURES) $(`feature-${name}`).checked = config.features[name];
   } catch (error) {
     $("camera-status").textContent = `Server nicht erreichbar: ${error.message}`;
@@ -54,6 +73,10 @@ $("config").addEventListener("submit", async event => {
       interval_seconds: Number($("interval").value),
       max_images: Number($("limit").value),
       preset_fps: Number($("preset-fps").value),
+      night_mode: $("night-mode").checked,
+      night_max_exposure_seconds: Number($("night-exposure").value),
+      night_max_gain: Number($("night-gain").value),
+      night_threshold: Number($("night-threshold").value),
       features
     });
     $("config-status").textContent = "Einstellungen gespeichert.";

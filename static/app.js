@@ -11,6 +11,7 @@ let videoPending = false;      // läuft gerade ein vom Besucher gestarteter Exp
 let cameraUnavailable = false; // war die Kamera bei der letzten Abfrage gestört?
 let images = [];               // Bildnamen für den Zeitstrahl, älteste zuerst
 let features = null;           // zuletzt bekannte Freigaben
+let exposures = null;          // Anzahl Langzeitbelichtungen bei der letzten Abfrage
 
 $("stream-url").textContent = new URL("/stream.mjpg", location.href).href;
 
@@ -72,18 +73,38 @@ async function status() {
   try {
     const data = await request("/api/status");
     applyFeatures(data.features);
-    if (data.features.live) {
-      $("camera-status").textContent = data.camera_error ? `Kamera: ${data.camera_error}` : "Kamera verbunden";
-      // Kamera wieder da? Dann Livebild neu verbinden.
-      if (cameraUnavailable && !data.camera_error) $("live").src = `/stream.mjpg?t=${Date.now()}`;
-      cameraUnavailable = Boolean(data.camera_error);
-    }
+    if (data.features.live) showLive(data);
     if (data.features.export) showVideoStatus(data.video_status);
     if (data.features.presets) showPresets(data.presets);
   } catch (error) {
     $("nothing").hidden = false;
     $("nothing").textContent = `Server nicht erreichbar: ${error.message}`;
   }
+}
+
+// Aktualisiert Livebild und Kamerastatus. Während einer Langzeitbelichtung
+// (nachts) ist die Kamera belegt: Das Livebild wird getrennt und ein Hinweis
+// mit der voraussichtlichen Restdauer angezeigt.
+function showLive(data) {
+  const exposure = data.exposure;
+  $("live").hidden = Boolean(exposure);
+  $("exposure-notice").hidden = !exposure;
+  if (exposure) {
+    $("live").removeAttribute("src");
+    $("exposure-notice").textContent = `Nachtaufnahme: Langzeitbelichtung läuft (${exposure.seconds} s). ` +
+      `Das Livebild ist bis ca. ${new Date(exposure.until).toLocaleTimeString()} gesperrt.`;
+    $("camera-status").textContent = "Nachtmodus aktiv";
+    cameraUnavailable = true;  // nach der Belichtung Livebild neu verbinden
+    return;
+  }
+  $("camera-status").textContent = data.camera_error ? `Kamera: ${data.camera_error}` :
+    data.night ? "Kamera verbunden – Nachtmodus aktiv, Aufnahmen werden lang belichtet" : "Kamera verbunden";
+  // Kamera wieder da oder seit der letzten Abfrage eine (evtl. kurze, verpasste)
+  // Langzeitbelichtung gelaufen? Dann Livebild neu verbinden.
+  const missedExposure = exposures !== null && data.exposures !== exposures;
+  exposures = data.exposures;
+  if ((cameraUnavailable || missedExposure) && !data.camera_error) $("live").src = `/stream.mjpg?t=${Date.now()}`;
+  cameraUnavailable = Boolean(data.camera_error);
 }
 
 // Zeigt den Fortschritt des Besucher-Exports und ggf. den Link zum Video.

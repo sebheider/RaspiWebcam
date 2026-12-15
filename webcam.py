@@ -10,7 +10,8 @@ Threads – das sind unabhängig voneinander laufende Programmteile):
              immer nur das neueste Bild (spart Arbeitsspeicher).
 2. Aufnahme: Speichert in einem einstellbaren Abstand (z. B. jede Minute) das
              aktuelle Bild als Datei. Alte Bilder werden gelöscht, sobald eine
-             Höchstanzahl überschritten ist.
+             Höchstanzahl überschritten ist. Wird es draußen dunkel, schaltet
+             der Nachtmodus auf echte Langzeitbelichtungen um (siehe unten).
 3. Videos:   Erstellt aus gespeicherten Bildern Zeitraffervideos – entweder auf
              Wunsch eines Besuchers (Export) oder automatisch für feste
              Zeiträume wie "Gestern" oder "Letzte 7 Tage".
@@ -19,8 +20,20 @@ Threads – das sind unabhängig voneinander laufende Programmteile):
              Export, fertige Videos), legt der Betreiber auf der
              passwortgeschützten Konfigurationsseite "/admin" fest.
 
+Nachtmodus (Langzeitbelichtung)
+-------------------------------
+Das Livebild läuft mit 5 Bildern pro Sekunde; jedes Bild kann daher höchstens
+1/5 Sekunde belichtet werden – nachts viel zu kurz. Ist der Nachtmodus
+eingeschaltet, misst das Programm bei jeder Aufnahme die Helligkeit. Ist es zu
+dunkel, wird der Livestream kurz angehalten (die Kamera kann immer nur von
+einem Programm benutzt werden) und "rpicam-still" nimmt ein Bild mit langer
+Belichtungszeit (bis zu mehreren Minuten) auf. Anhand der Helligkeit jedes
+Nachtbildes wird die Belichtung für das nächste Bild automatisch angepasst;
+deutlich fehlbelichtete Bilder werden sofort wiederholt. Sobald es hell genug
+ist, schaltet das Programm von selbst zurück auf normale Aufnahmen.
+
 Das Programm benötigt nur Python selbst sowie die Systemprogramme
-"rpicam-vid" (Kamera) und "ffmpeg" (Videoerstellung).
+"rpicam-vid"/"rpicam-still" (Kamera) und "ffmpeg" (Videos, Helligkeitsmessung).
 """
 
 # --- Bausteine aus der Python-Standardbibliothek ----------------------------
@@ -68,7 +81,24 @@ DEFAULTS = {
     "max_images": 1000,         # höchstens so viele Bilder aufbewahren
     "features": {name: True for name in FEATURES},  # alle Bereiche sichtbar
     "preset_fps": 10,           # Bilder pro Sekunde in den fertigen Videos
+    "night_mode": True,         # nachts automatisch Langzeitbelichtungen?
+    "night_max_exposure_seconds": 120,  # längste erlaubte Belichtungszeit
+    "night_max_gain": 8,        # höchste Signalverstärkung (mehr = heller, aber mehr Rauschen)
+    "night_threshold": 40,      # Helligkeit (0–255), unter der es als Nacht gilt
 }
+
+# --- Einstellungen der Belichtungsautomatik im Nachtmodus -------------------
+# Die Belichtung wird als "Belichtungsmenge" = Belichtungszeit (µs) × Verstärkung
+# gerechnet. Doppelte Menge = doppelt so viel Licht auf dem Sensor.
+NIGHT_TARGET_LUMA = 110        # angestrebte mittlere Bildhelligkeit (0–255)
+NIGHT_START_EXPOSURE = 4_000_000  # erste Nachtbelichtung: 4 s bei Verstärkung 1
+DAY_EXPOSURE = 500_000         # braucht es weniger als 0,5 s, ist wieder Tag
+NIGHT_ATTEMPTS = 3             # Aufnahmen pro Intervall, bis die Belichtung passt
+NIGHT_TOLERANCE = (0.6, 1.7)   # akzeptierte Abweichung von der idealen Belichtung
+# Längste Belichtungszeit (Sekunden) der bekannten Kamerasensoren laut
+# Raspberry-Pi-Dokumentation. Wird automatisch erkannt und begrenzt den
+# eingestellten Höchstwert, damit rpicam-still nicht mit Fehler abbricht.
+SENSOR_MAX_EXPOSURE = {"ov5647": 6, "imx219": 11, "imx708": 112, "imx477": 670, "imx296": 15}
 
 # Die vorgefertigten Videos: (interner Name, Anzeigename, Anzahl Tage).
 # Jedes Video umfasst vollständige Kalendertage, die heute um Mitternacht
@@ -96,12 +126,14 @@ def validate_config(value):
     # Es müssen genau die erwarteten Einträge vorhanden sein – nicht mehr, nicht weniger.
     if not isinstance(value, dict) or set(value) != set(DEFAULTS):
         raise ValueError("Ungültige Konfiguration")
-    # "enabled" muss wirklich Ja/Nein (True/False) sein.
-    if type(value["enabled"]) is not bool:
-        raise ValueError("enabled muss ein Boolean sein")
+    # Schalter müssen wirklich Ja/Nein (True/False) sein.
+    for key in ("enabled", "night_mode"):
+        if type(value[key]) is not bool:
+            raise ValueError(f"{key} muss ein Boolean sein")
     # Zahlen müssen ganze Zahlen innerhalb sinnvoller Grenzen sein.
     for key, low, high in (("interval_seconds", 5, 86400), ("max_images", 1, 100000),
-                           ("preset_fps", 1, 60)):
+                           ("preset_fps", 1, 60), ("night_max_exposure_seconds", 1, 1000),
+                           ("night_max_gain", 1, 16), ("night_threshold", 1, 254)):
         if type(value[key]) is not int or not low <= value[key] <= high:
             raise ValueError(f"{key} muss zwischen {low} und {high} liegen")
     # Die Freigaben müssen für jeden der vier Bereiche ein Ja/Nein enthalten.
@@ -168,6 +200,33 @@ def sample(items, limit):
     return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
 
 
+def exposure_factor(luma):
+    """Um welchen Faktor muss die Belichtung wachsen, damit das Bild gut wird?
+
+    "luma" ist die gemessene mittlere Helligkeit (0 = schwarz, 255 = weiß).
+    JPEG-Helligkeiten sind nicht linear (Gammakurve ≈ 2,2): Ein halb so
+    helles Bild hat nicht halb so viel Licht bekommen. Deshalb wird über die
+    Gammakurve zurückgerechnet. Der Faktor ist auf 1/16 … 16 begrenzt, weil
+    bei ganz schwarzen oder ganz weißen Bildern keine genaue Aussage möglich ist.
+    """
+    if luma >= 250:
+        return 1 / 16  # überbelichtet: wie stark, lässt sich nicht messen
+    luma = max(luma, 1)
+    return min(max((NIGHT_TARGET_LUMA / luma) ** 2.2, 1 / 16), 16)
+
+
+def split_exposure(amount, max_shutter, max_gain):
+    """Teilt eine Belichtungsmenge in Belichtungszeit (µs) und Verstärkung auf.
+
+    Bevorzugt wird eine längere Belichtungszeit, weil Verstärkung das Bild
+    stärker rauschen lässt. Erst wenn die Höchstzeit erreicht ist, wird
+    zusätzlich verstärkt (höchstens bis max_gain).
+    """
+    shutter = int(max(1, min(amount, max_shutter)))
+    gain = round(min(max(amount / shutter, 1.0), max_gain), 2)
+    return shutter, gain
+
+
 def preset_ranges(now=None):
     """Berechnet für jedes vorgefertigte Video Beginn und Ende.
 
@@ -224,28 +283,63 @@ class Camera:
         self.frame = None        # das neueste JPEG-Bild (oder None = keins)
         self.sequence = 0        # Zähler, der bei jedem neuen Bild steigt
         self.error = "Kamera wird gestartet"  # Fehlermeldung für die Anzeige
+        # Während einer Langzeitbelichtung angehalten? Dann steht hier ein
+        # Dictionary mit Dauer und voraussichtlichem Ende, sonst None.
+        self.paused = None
+        self.process = None      # das laufende rpicam-vid (oder None)
+        self.pauses = 0          # Anzahl bisheriger Pausen (Webseite verbindet danach neu)
+
+    def pause(self, info):
+        """Hält den Livestream an und gibt die Kamera frei.
+
+        Kehrt erst zurück, wenn rpicam-vid beendet ist – danach kann ein
+        anderes Programm (rpicam-still) die Kamera benutzen.
+        """
+        with self.condition:
+            self.paused = info
+            self.pauses += 1
+            self.frame = None
+            self.error = None
+            if self.process:
+                self.process.terminate()
+            self.condition.notify_all()  # Zuschauer wecken, damit sie aufhören
+            self.condition.wait_for(lambda: self.process is None, timeout=10)
+
+    def resume(self):
+        """Startet den Livestream nach einer Langzeitbelichtung wieder."""
+        with self.condition:
+            self.paused = None
+            self.error = "Kamera wird gestartet"
+            self.condition.notify_all()
 
     def run(self):
         """Endlosschleife: Kameraprogramm starten und Bilder auslesen.
 
         Stürzt die Kamera ab oder ist sie nicht angeschlossen, wird nach
-        5 Sekunden ein neuer Versuch gestartet.
+        5 Sekunden ein neuer Versuch gestartet. Während einer Pause
+        (Langzeitbelichtung) wird gewartet.
         """
         while True:
             try:
-                # rpicam-vid liefert einen Strom aus aneinandergereihten
-                # JPEG-Bildern (MJPEG) mit 1280×720 Pixeln und 5 Bildern/s.
-                process = subprocess.Popen(
-                    ["rpicam-vid", "--nopreview", "--timeout", "0", "--codec", "mjpeg",
-                     "--width", "1280", "--height", "720", "--framerate", "5", "--output", "-"],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                )
+                with self.condition:
+                    # Nicht starten, solange eine Langzeitbelichtung läuft.
+                    self.condition.wait_for(lambda: self.paused is None)
+                    # rpicam-vid liefert einen Strom aus aneinandergereihten
+                    # JPEG-Bildern (MJPEG) mit 1280×720 Pixeln und 5 Bildern/s.
+                    process = subprocess.Popen(
+                        ["rpicam-vid", "--nopreview", "--timeout", "0", "--codec", "mjpeg",
+                         "--width", "1280", "--height", "720", "--framerate", "5", "--output", "-"],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    )
+                    self.process = process
                 buffer = bytearray()  # Zwischenspeicher für noch unvollständige Bilder
                 try:
                     while True:
                         # Bis zu 64 KB Daten von der Kamera lesen.
                         chunk = os.read(process.stdout.fileno(), 65536)
                         if not chunk:
+                            if self.paused is not None:
+                                break  # absichtlich für eine Langzeitbelichtung beendet
                             raise RuntimeError("Kameraprozess beendet")
                         buffer.extend(chunk)
                         # Einzelne Bilder heraustrennen: Jedes JPEG beginnt mit den
@@ -271,20 +365,25 @@ class Camera:
                             frame = bytes(buffer[start:end + 2])
                             del buffer[:end + 2]
                             with self.condition:
-                                self.frame = frame
-                                self.sequence += 1
-                                self.error = None
-                                self.condition.notify_all()  # Zuschauer "anklingeln"
+                                if self.paused is None:
+                                    self.frame = frame
+                                    self.sequence += 1
+                                    self.error = None
+                                    self.condition.notify_all()  # Zuschauer "anklingeln"
                 finally:
                     # Egal was passiert: das Kameraprogramm sauber beenden.
                     process.terminate()
                     process.wait()
                     process.stdout.close()
+                    with self.condition:
+                        self.process = None
+                        self.condition.notify_all()  # wartende pause() wecken
             except (OSError, RuntimeError) as exc:
                 # Fehler merken (wird auf der Webseite angezeigt) und kurz warten.
                 with self.condition:
-                    self.frame = None
-                    self.error = str(exc)
+                    if self.paused is None:
+                        self.frame = None
+                        self.error = str(exc)
                     self.condition.notify_all()
                 time.sleep(5)
 
@@ -320,6 +419,13 @@ class Service:
         self.video_status = "Noch kein Video erstellt"
         self.preset_status = {}              # Zustand der vorgefertigten Videos
         self.capture_error = None            # letzte Fehlermeldung beim Speichern
+        # Zustand des Nachtmodus: läuft er gerade, welche Belichtungsmenge
+        # (µs × Verstärkung) ist für das nächste Bild geplant, und wie wurde
+        # das letzte Nachtbild belichtet (für die Anzeige)?
+        self.night = False
+        self.night_exposure = NIGHT_START_EXPOSURE
+        self.last_night = None
+        self.sensor_limit = None             # erkannte Höchstbelichtung des Sensors (s)
         # "Events" sind Signale, mit denen ein wartender Programmteil vorzeitig
         # geweckt werden kann (z. B. wenn sich Einstellungen ändern).
         self.changed = threading.Event()
@@ -353,7 +459,9 @@ class Service:
             previous, self.config = self.config, config
         # Nur wenn sich Aufnahme-Einstellungen geändert haben, den Aufnahme-Teil
         # wecken (er macht dann sofort ein Bild und nutzt das neue Intervall).
-        if any(previous[k] != config[k] for k in ("enabled", "interval_seconds", "max_images")):
+        if any(previous[k] != config[k] for k in ("enabled", "interval_seconds", "max_images",
+                                                   "night_mode", "night_max_exposure_seconds",
+                                                   "night_max_gain", "night_threshold")):
             self.changed.set()
         # Der Video-Teil prüft, ob z. B. neu freigegebene Videos erstellt werden müssen.
         self.presets_changed.set()
@@ -368,10 +476,11 @@ class Service:
         low, high = image_name(start), image_name(end)
         return [n for n in reversed(self.list_images()) if low <= n < high]
 
-    def capture(self):
+    def capture(self, frame=None):
         """Speichert das aktuelle Kamerabild. Gibt False zurück, wenn es keins gibt."""
-        with self.camera.condition:
-            frame = self.camera.frame
+        if frame is None:
+            with self.camera.condition:
+                frame = self.camera.frame
         if frame is None:
             return False
         name = image_name(dt.datetime.now(dt.timezone.utc))
@@ -382,28 +491,159 @@ class Service:
             temporary.replace(self.images / name)
         finally:
             temporary.unlink(missing_ok=True)
-        # Älteste Bilder löschen, wenn die eingestellte Höchstanzahl überschritten ist.
+        self.prune()
+        return True
+
+    def prune(self):
+        """Löscht die ältesten Bilder, wenn die Höchstanzahl überschritten ist."""
         with self.lock:
             limit = self.config["max_images"]
         for old in self.list_images()[limit:]:
             (self.images / old).unlink(missing_ok=True)
+
+    def capture_cycle(self, config):
+        """Eine planmäßige Aufnahme – tagsüber vom Livebild, nachts lang belichtet.
+
+        Ohne Nachtmodus wird einfach das aktuelle Livebild gespeichert. Mit
+        Nachtmodus wird tagsüber vorher die Helligkeit gemessen; ist das
+        Livebild zu dunkel, beginnt die Nacht und es wird sofort eine
+        Langzeitbelichtung gemacht.
+        """
+        if not config["night_mode"]:
+            self.night = False
+            return self.capture()
+        if not self.night:
+            with self.camera.condition:
+                frame = self.camera.frame
+            if frame is None:
+                return False
+            luma = self.brightness(frame)
+            if luma is None or luma >= config["night_threshold"]:
+                return self.capture(frame)
+            self.night = True
+        return self.night_capture(config)
+
+    def night_capture(self, config):
+        """Nimmt ein lang belichtetes Nachtbild auf und regelt die Belichtung nach.
+
+        Ist das Bild deutlich zu hell oder zu dunkel, wird es verworfen und
+        sofort mit korrigierter Belichtung wiederholt (höchstens
+        NIGHT_ATTEMPTS Versuche). Braucht es nur noch eine kurze Belichtung,
+        ist es wieder Tag und der Nachtmodus endet.
+        """
+        max_seconds = min(config["night_max_exposure_seconds"], self.detect_sensor_limit())
+        max_shutter, max_gain = max_seconds * 1_000_000, config["night_max_gain"]
+        for attempt in range(1, NIGHT_ATTEMPTS + 1):
+            shutter, gain = split_exposure(self.night_exposure, max_shutter, max_gain)
+            path = self.long_exposure(shutter, gain)
+            luma = self.brightness(path.read_bytes())
+            self.last_night = {"time": dt.datetime.now(dt.timezone.utc).isoformat(),
+                               "shutter_seconds": shutter / 1_000_000, "gain": gain,
+                               "brightness": None if luma is None else round(luma)}
+            if luma is None:
+                return True  # Messung fehlgeschlagen: Bild behalten, Belichtung beibehalten
+            used = shutter * gain
+            wanted = used * exposure_factor(luma)
+            if wanted < DAY_EXPOSURE:
+                # So hell, dass das Livebild wieder genügt: zurück zum Tagbetrieb.
+                # Ein völlig überbelichtetes Bild ist unbrauchbar und wird verworfen.
+                if luma >= 250:
+                    path.unlink(missing_ok=True)
+                self.night = False
+                self.night_exposure = NIGHT_START_EXPOSURE
+                return True
+            # Nicht mehr planen, als Kamera und Einstellungen erlauben.
+            self.night_exposure = min(wanted, max_shutter * max_gain)
+            low, high = NIGHT_TOLERANCE
+            if attempt == NIGHT_ATTEMPTS or low <= self.night_exposure / used <= high:
+                return True
+            path.unlink(missing_ok=True)  # deutlich fehlbelichtet -> wiederholen
         return True
+
+    def long_exposure(self, shutter, gain):
+        """Macht mit rpicam-still eine Langzeitbelichtung und speichert sie.
+
+        Der Livestream wird dafür angehalten (Hinweis auf der Webseite) und
+        danach wieder gestartet. Gibt den Pfad des neuen Bildes zurück.
+        """
+        start = dt.datetime.now(dt.timezone.utc)
+        seconds = shutter / 1_000_000
+        name = image_name(start)
+        temporary = self.images / (name + ".tmp")
+        self.camera.pause({"seconds": round(seconds, 1),
+                           "until": (start + dt.timedelta(seconds=seconds)).isoformat()})
+        try:
+            # --immediate: sofort aufnehmen, ohne Vorschau und ohne automatische
+            # Belichtungsmessung; Belichtungszeit und Verstärkung sind fest vorgegeben.
+            # Lange Belichtungen brauchen intern mehrere Sensorbilder, daher großzügiger Zeitrahmen.
+            subprocess.run(["rpicam-still", "--nopreview", "--immediate", "--width", "1280",
+                            "--height", "720", "--shutter", str(shutter), "--gain", f"{gain:.2f}",
+                            "--denoise", "cdn_hq", "--encoding", "jpg", "--quality", "90",
+                            "--output", str(temporary)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=seconds * 5 + 60)
+            temporary.replace(self.images / name)
+        finally:
+            temporary.unlink(missing_ok=True)
+            self.camera.resume()
+        self.prune()
+        return self.images / name
+
+    def brightness(self, jpeg):
+        """Mittlere Helligkeit (0–255) eines JPEG-Bildes; None bei Fehler.
+
+        ffmpeg verkleinert das Bild auf 64×36 Graustufen-Pixel; deren
+        Durchschnitt ist die Helligkeit. So braucht Python keine Bildbibliothek.
+        """
+        try:
+            result = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-vf",
+                                     "scale=64:36,format=gray", "-frames:v", "1", "-f", "rawvideo",
+                                     "pipe:1"], input=jpeg, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, check=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return sum(result.stdout) / len(result.stdout) if result.stdout else None
+
+    def detect_sensor_limit(self):
+        """Ermittelt einmalig die längste Belichtungszeit des Kamerasensors.
+
+        "rpicam-still --list-cameras" nennt den Sensor (z. B. "imx708" =
+        Camera Module 3). Bei unbekanntem Sensor gilt nur die Einstellung.
+        """
+        if self.sensor_limit is None:
+            self.sensor_limit = float("inf")
+            try:
+                output = subprocess.run(["rpicam-still", "--list-cameras"], capture_output=True,
+                                        text=True, timeout=30).stdout
+            except (OSError, subprocess.SubprocessError):
+                output = ""
+            for sensor, limit in SENSOR_MAX_EXPOSURE.items():
+                if sensor in output:
+                    self.sensor_limit = limit
+                    break
+        return self.sensor_limit
+
+    def night_status(self):
+        """Zustand des Nachtmodus für die Konfigurationsseite."""
+        return {"active": self.night, "last": self.last_night,
+                "sensor_limit": None if self.sensor_limit in (None, float("inf")) else self.sensor_limit}
 
     def schedule(self):
         """Endlosschleife für automatische Aufnahmen im eingestellten Abstand."""
         while True:
             with self.lock:
                 config = self.config.copy()
+            started = time.monotonic()
             if config["enabled"]:
                 try:
-                    self.capture()
+                    self.capture_cycle(config)
                     self.capture_error = None
-                except OSError as exc:
+                except (OSError, subprocess.SubprocessError) as exc:
                     # z. B. Speicher voll: Fehler merken, im nächsten Intervall erneut versuchen.
                     self.capture_error = str(exc)
             # Warten bis zum nächsten Intervall – oder früher, wenn sich die
-            # Einstellungen ändern.
-            self.changed.wait(config["interval_seconds"])
+            # Einstellungen ändern. Die Dauer einer Langzeitbelichtung zählt mit.
+            self.changed.wait(max(0, config["interval_seconds"] - (time.monotonic() - started)))
             self.changed.clear()
 
     def make_video(self, start, end, fps):
@@ -631,9 +871,16 @@ def handler_for(service):
                 # Öffentlicher Status: verrät nur, was zu den freigegebenen Bereichen gehört.
                 result = {"features": features}
                 with service.camera.condition:
-                    camera_error = service.camera.error
+                    camera_error, paused = service.camera.error, service.camera.paused
+                    pauses = service.camera.pauses
                 if features["live"]:
                     result["camera_error"] = camera_error
+                    # Läuft eine Langzeitbelichtung, ist das Livebild bis "until" gesperrt.
+                    # "exposures" zählt die Belichtungen, damit die Seite auch nach
+                    # einer kurzen, zwischen zwei Abfragen verpassten Pause neu verbindet.
+                    result["exposure"] = paused
+                    result["exposures"] = pauses
+                    result["night"] = service.night
                 if features["export"]:
                     result["video_status"] = service.video_status
                 if features["presets"]:
@@ -642,9 +889,10 @@ def handler_for(service):
             elif path == "/api/config":
                 # Vollständige Einstellungen und Fehlerdetails – nur nach Anmeldung.
                 with service.camera.condition:
-                    camera_error = service.camera.error
+                    camera_error, paused = service.camera.error, service.camera.paused
                 self.json_response({"config": service.get_config(), "camera_error": camera_error,
-                                    "capture_error": service.capture_error})
+                                    "capture_error": service.capture_error, "exposure": paused,
+                                    "night": service.night_status()})
             elif path == "/api/images" and features["timeline"]:
                 self.json_response(service.list_images())
             elif path == "/stream.mjpg" and features["live"]:
@@ -686,6 +934,10 @@ def handler_for(service):
             so entsteht ein flüssiges Bewegtbild.
             """
             with service.camera.condition:
+                if service.camera.paused is not None:
+                    self.send_error(HTTPStatus.SERVICE_UNAVAILABLE,
+                                    "Langzeitbelichtung läuft, Livebild vorübergehend gesperrt")
+                    return
                 if service.camera.frame is None:
                     self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "Kamera nicht verfügbar")
                     return
@@ -696,14 +948,17 @@ def handler_for(service):
             sequence = -1  # Nummer des zuletzt gesendeten Bildes
             try:
                 while True:
-                    # Warten, bis die Kamera "klingelt" (neues Bild), höchstens 15 s.
+                    # Warten, bis die Kamera "klingelt" (neues Bild oder Beginn einer
+                    # Langzeitbelichtung), höchstens 15 s.
                     with service.camera.condition:
                         service.camera.condition.wait_for(
-                            lambda: service.camera.sequence != sequence and service.camera.frame is not None,
+                            lambda: service.camera.paused is not None or (
+                                service.camera.sequence != sequence and service.camera.frame is not None),
                             timeout=15)
                         frame = service.camera.frame
                         current = service.camera.sequence
-                    # Kein neues Bild in 15 s (Kamera ausgefallen) -> Verbindung beenden.
+                    # Kein neues Bild in 15 s (Kamera ausgefallen) oder Langzeitbelichtung
+                    # (Bild ist dann None) -> Verbindung beenden.
                     if frame is None or current == sequence:
                         break
                     # Auch wenn das Livebild später ausgeblendet wird: laufende

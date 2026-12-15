@@ -2,22 +2,32 @@
 
 Eine schlanke Webcam für Raspberry Pi OS mit Livebild, zeitgesteuerten
 Einzelbildern, Zeitstrahl, Zeitraffer-Export und automatisch erstellten Videos
-(Gestern, Letzte 7 Tage, Letzte 30 Tage). Welche Bereiche Besucher sehen, wird
+(Gestern, Letzte 7 Tage, Letzte 30 Tage). Nachts entstehen automatisch echte
+Langzeitbelichtungen (bis zu mehreren Minuten). Welche Bereiche Besucher sehen, wird
 auf einer passwortgeschützten Konfigurationsseite festgelegt. Der Kameraprozess
 liefert einen gemeinsamen MJPEG-Stream; im Arbeitsspeicher wird nur das neueste
 Bild vorgehalten. Python benötigt keine zusätzlichen Pakete.
 
 ## Ansichten
 
-[Besucherseite](docs/screenshots/desktop.png) (simulierte Kamera) ·
-[Konfiguration](docs/screenshots/konfiguration.png) ·
-[Mobil](docs/screenshots/mobil.png) (ältere Version ohne Kamera).
+**Besucherseite während einer nächtlichen Langzeitbelichtung** – das Livebild
+ist gesperrt, ein Hinweis nennt Dauer und voraussichtliches Ende:
+
+![Besucherseite im Nachtmodus](docs/screenshots/nachtmodus.png)
+
+**Konfiguration** mit Nachtmodus-Einstellungen und Zustand der letzten
+Nachtaufnahme:
+
+![Konfigurationsseite](docs/screenshots/konfiguration.png)
+
+Weitere Ansichten: [Besucherseite tagsüber](docs/screenshots/desktop.png)
+(simulierte Kamera) · [Mobil](docs/screenshots/mobil.png) (ältere Version ohne Kamera).
 
 ## Voraussetzungen
 
 - Raspberry Pi mit angeschlossenem Kameramodul und aktuellem Raspberry Pi OS
-- Python 3.8 oder neuer, `rpicam-vid` (Raspberry Pi OS Bookworm oder neuer) und
-  `ffmpeg`
+- Python 3.8 oder neuer, `rpicam-vid` und `rpicam-still` (Raspberry Pi OS
+  Bookworm oder neuer) sowie `ffmpeg`
 - Ausreichend freier Speicherplatz für Bilder und Video
 
 Installation der Systempakete und Kameraprüfung:
@@ -29,7 +39,7 @@ rpicam-hello --list-cameras
 ```
 
 Je nach Raspberry-Pi-OS-Version kann das Paket mit den `rpicam-*`-Programmen
-anders heißen. Die Anwendung benötigt ausdrücklich `rpicam-vid`; ältere
+anders heißen. Die Anwendung benötigt ausdrücklich `rpicam-vid`/`rpicam-still`; ältere
 `libcamera-vid`-Installationen werden nicht automatisch verwendet.
 
 ## Start
@@ -87,6 +97,52 @@ direkt im Internet veröffentlichen. Für externen Zugriff einen abgesicherten
 Zugang mit TLS (z. B. Reverse-Proxy oder VPN) vorschalten. Freigegebene Bereiche
 der Besucherseite sind ohne Anmeldung für jeden im Netz erreichbar.
 
+## Nachtmodus (Langzeitbelichtung)
+
+Das Livebild läuft mit 5 Bildern/s; jedes Bild kann daher höchstens 1/5 s
+belichtet werden – nachts viel zu wenig. Ist der Nachtmodus eingeschaltet
+(Standard), passiert Folgendes automatisch:
+
+1. **Nacht erkennen:** Vor jeder planmäßigen Aufnahme misst `ffmpeg` die
+   mittlere Helligkeit (0–255) des Livebilds. Liegt sie unter dem Schwellwert
+   „Nacht unter Helligkeit“ (Standard 40), beginnt der Nachtbetrieb.
+2. **Lang belichten:** Der Livestream wird angehalten (die Kamera kann nur von
+   einem Programm gleichzeitig genutzt werden) und `rpicam-still` nimmt ein
+   Bild mit fester, langer Belichtungszeit auf. Besucher sehen währenddessen
+   statt des Livebilds einen Hinweis mit Dauer und voraussichtlichem Ende;
+   `/stream.mjpg` antwortet mit HTTP 503. Danach läuft das Livebild bis zur
+   nächsten Aufnahme wieder.
+3. **Belichtung regeln:** Die Helligkeit jedes Nachtbildes wird gemessen und
+   die Belichtung für das nächste Bild so angepasst, dass eine mittlere
+   Helligkeit von etwa 110 erreicht wird. Zuerst wird die Belichtungszeit
+   verlängert (bis „Längste Belichtung“), erst danach verstärkt (bis „Höchste
+   Verstärkung“), weil Verstärkung mehr Bildrauschen erzeugt. Deutlich zu
+   dunkle oder zu helle Bilder werden verworfen und sofort mit korrigierter
+   Belichtung wiederholt (höchstens 3 Versuche pro Intervall). Die erste
+   Nachtaufnahme beginnt mit 4 s.
+4. **Tag erkennen:** Reicht rechnerisch eine Belichtung unter 0,5 s, endet der
+   Nachtbetrieb und es werden wieder Bilder aus dem Livebild gespeichert.
+
+Die längste mögliche Belichtungszeit hängt vom Kameramodul ab. Der Sensor
+wird mit `rpicam-still --list-cameras` erkannt und begrenzt die Einstellung
+automatisch:
+
+| Kameramodul | Sensor | max. Belichtung |
+|---|---|---|
+| Camera Module v1 | ov5647 | 6 s |
+| Camera Module v2 | imx219 | 11 s |
+| Camera Module 3 | imx708 | 112 s |
+| HQ Camera | imx477 | 670 s |
+| Global Shutter Camera | imx296 | 15 s |
+
+Hinweise: Eine Langzeitbelichtung dauert in der Praxis etwas länger als die
+Belichtungszeit selbst. Das Aufnahmeintervall wird ab Beginn einer Aufnahme
+gerechnet; ist eine Belichtung länger als das Intervall, folgen die Nachtbilder
+direkt aufeinander. Die Kamera sollte nachts ruhig montiert sein, sonst
+verwackeln die Bilder. Für Schwellwert und Höchstwerte ggf. etwas
+experimentieren – der Zustand der letzten Nachtaufnahme (Belichtungszeit,
+Verstärkung, Helligkeit) wird auf der Konfigurationsseite angezeigt.
+
 ## Bedienung
 
 1. Auf der Konfigurationsseite automatische Aufnahmen aktivieren und Intervall
@@ -114,7 +170,9 @@ Speicherplatzüberwachung; freien Speicher regelmäßig prüfen und den Datenord
 bei Bedarf sichern.
 
 Der Kameradienst startet `rpicam-vid` mit 1280 × 720 Pixeln und 5 Bildern/s
-und versucht bei einem Fehler erneut zu starten. Die Statusanzeige meldet
+und versucht bei einem Fehler erneut zu starten. Nachtbilder werden mit
+`rpicam-still` in derselben Auflösung aufgenommen, damit Zeitraffer einheitlich
+bleiben. Die Statusanzeige meldet
 Kamera-, Aufnahme- und Exportfehler; bei Speicherfehlern wird die Aufnahme im
 nächsten Intervall erneut versucht. Eine beschädigte Konfigurationsdatei
 verhindert den Start, damit keine unerwarteten Aufnahmen aktiviert werden.
@@ -140,6 +198,9 @@ einem Raspberry Pi mit angeschlossener Kamera und installiertem ffmpeg.
 
 ## Änderungshistorie
 
+- Nachtmodus: automatische Langzeitbelichtungen mit `rpicam-still`,
+  Belichtungsregelung anhand der Bildhelligkeit, Sensorerkennung, gesperrtes
+  Livebild mit Hinweis während der Belichtung.
 - Sichtbarkeit von Livebild, Zeitstrahl, Export und fertigen Videos
   konfigurierbar; passwortgeschützte Konfigurationsseite (`data/admin.json`);
   Export über Zeitraum statt Einzelauswahl; automatische Videos für Gestern,
