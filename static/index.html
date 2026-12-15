@@ -1,44 +1,80 @@
 <!doctype html>
+<!--
+  Besucherseite der RaspiWebcam.
+  Alle vier Bereiche (Livebild, Zeitstrahl, Export, fertige Videos) sind
+  zunächst versteckt ("hidden"). Das Skript app.js fragt beim Server nach,
+  welche Bereiche in der Konfiguration freigegeben sind, und blendet nur
+  diese ein.
+-->
 <html lang="de">
 <head>
   <meta charset="utf-8">
+  <!-- Sorgt für eine passende Darstellung auf Smartphones. -->
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RaspiWebcam</title>
   <link rel="stylesheet" href="/style.css">
+  <!-- "defer": Skript erst ausführen, wenn die Seite vollständig geladen ist. -->
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header><h1>RaspiWebcam</h1><p>Kamera, Aufnahmen und Zeitraffer</p></header>
   <main>
-    <section>
+    <!-- Hinweis, falls der Betreiber keinen einzigen Bereich freigegeben hat. -->
+    <p id="nothing" hidden>Derzeit sind keine Inhalte freigegeben.</p>
+
+    <!-- 1. Livebild: zeigt den laufenden Kamerastrom. -->
+    <section id="live-section" hidden>
       <h2>Livebild</h2>
-      <img id="live" class="live" src="/stream.mjpg" alt="Livebild der Kamera">
+      <!-- Das Bild wird erst per Skript mit dem Stream verbunden (src). -->
+      <img id="live" class="live" alt="Livebild der Kamera">
       <p>Stream-URL: <a href="/stream.mjpg"><code id="stream-url"></code></a></p>
       <p id="camera-status" role="status"></p>
     </section>
-    <section>
-      <h2>Aufnahmen konfigurieren</h2>
-      <form id="config">
-        <label><input id="enabled" type="checkbox"> Automatische Aufnahmen aktivieren</label>
-        <label>Intervall in Sekunden <input id="interval" type="number" min="5" max="86400" required></label>
-        <label>Maximale Bildanzahl <input id="limit" type="number" min="1" max="100000" required></label>
-        <button>Speichern</button>
-      </form>
-      <p id="config-status" role="status"></p>
-    </section>
-    <section>
-      <h2>Historie</h2>
-      <p>Zeiten werden in deiner lokalen Zeitzone angezeigt. Bilder auswählen und ein Zeitraffervideo erstellen.</p>
+
+    <!-- 2. Zeitstrahl: mit dem Schieberegler durch gespeicherte Bilder blättern. -->
+    <section id="timeline-section" hidden>
+      <h2>Zeitstrahl</h2>
+      <p>Mit dem Regler durch die Aufnahmen blättern. Zeiten in deiner lokalen Zeitzone.</p>
       <div class="controls">
+        <button id="previous" type="button" aria-label="Älteres Bild">◀</button>
+        <!-- Schieberegler; links = ältestes, rechts = neuestes Bild. -->
+        <input id="slider" class="slider" type="range" min="0" max="0" value="0" aria-label="Zeitpunkt">
+        <button id="next" type="button" aria-label="Neueres Bild">▶</button>
         <button id="refresh" type="button">Aktualisieren</button>
-        <button id="select-all" type="button">Alle auswählen</button>
-        <label>Bilder pro Sekunde <input id="fps" type="number" min="1" max="60" value="10"></label>
-        <button id="create" type="button">Zeitraffer erstellen</button>
       </div>
+      <p><time id="timeline-time"></time></p>
+      <a id="timeline-link" target="_blank" rel="noopener" hidden>
+        <img id="timeline-image" class="live" alt="Ausgewählte Aufnahme">
+      </a>
+      <p id="timeline-empty" hidden>Noch keine Aufnahmen vorhanden.</p>
+      <!-- Nur sichtbar, wenn zusätzlich der Export freigegeben ist. -->
+      <div id="timeline-export" class="controls" hidden>
+        <button id="use-start" type="button">Als Beginn für Export</button>
+        <button id="use-end" type="button">Als Ende für Export</button>
+      </div>
+    </section>
+
+    <!-- 3. Export: eigenes Zeitraffervideo aus einem Zeitraum erstellen. -->
+    <section id="export-section" hidden>
+      <h2>Video exportieren</h2>
+      <p>Zeitraum wählen (Ende einschließlich) und ein Zeitraffervideo aus allen Bildern darin erstellen.</p>
+      <form id="export" class="controls">
+        <label>Beginn <input id="start" type="datetime-local" step="1" required></label>
+        <label>Ende <input id="end" type="datetime-local" step="1" required></label>
+        <label>Bilder pro Sekunde <input id="fps" type="number" min="1" max="60" value="10" required></label>
+        <button id="create">Zeitraffer erstellen</button>
+      </form>
       <p id="video-status" role="status"></p>
       <a id="video-link" href="/timelapse.mp4" hidden>Zeitraffer herunterladen / ansehen</a>
-      <div id="history" class="history"></div>
+    </section>
+
+    <!-- 4. Vorgefertigte Videos (Gestern, Letzte 7 Tage, ...). -->
+    <section id="presets-section" hidden>
+      <h2>Fertige Zeitraffer</h2>
+      <p>Werden automatisch einmal täglich nach Mitternacht erstellt.</p>
+      <div id="presets" class="presets"></div>
     </section>
   </main>
+  <footer><a href="/admin">Konfiguration</a></footer>
 </body>
 </html>
