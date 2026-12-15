@@ -37,6 +37,8 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(webcam.Service(self.tmp.name, self.camera).config, config)
         for invalid in ({**config, "interval_seconds": True},
                         {**config, "max_images": 0}, {**config, "extra": 1},
+                        {**config, "night_mode": 1}, {**config, "night_max_exposure_seconds": 0},
+                        {**config, "night_max_gain": 17},
                         {**config, "features": {"live": True}},
                         {**config, "features": {**config["features"], "live": 1}}):
             with self.assertRaises(ValueError):
@@ -75,11 +77,69 @@ class ServiceTests(unittest.TestCase):
             if len(errors) == 2:
                 raise StopIteration
 
-        with patch.object(self.service, "capture", side_effect=[OSError("disk error"), True]), \
+        with patch.object(self.service, "capture_cycle", side_effect=[OSError("disk error"), True]), \
                 patch.object(self.service.changed, "wait", side_effect=wait):
             with self.assertRaises(StopIteration):
                 self.service.schedule()
         self.assertEqual(errors, ["disk error", None])
+
+    def test_exposure_helpers(self):
+        self.assertAlmostEqual(webcam.exposure_factor(webcam.NIGHT_TARGET_LUMA), 1)
+        self.assertEqual(webcam.exposure_factor(0), 16)
+        self.assertEqual(webcam.exposure_factor(255), 1 / 16)
+        # Erst die Belichtungszeit verlängern, dann (begrenzt) verstärken.
+        self.assertEqual(webcam.split_exposure(5_000_000, 10_000_000, 8), (5_000_000, 1.0))
+        self.assertEqual(webcam.split_exposure(40_000_000, 10_000_000, 8), (10_000_000, 4.0))
+        self.assertEqual(webcam.split_exposure(10 ** 9, 10_000_000, 8), (10_000_000, 8))
+
+    def fake_camera_tools(self, lumas, sensor="imx219"):
+        """Simuliert rpicam-still und ffmpeg; "lumas" = gemessene Helligkeiten der Reihe nach."""
+        calls = []
+
+        def run(command, **kwargs):
+            if command[:2] == ["rpicam-still", "--list-cameras"]:
+                return webcam.subprocess.CompletedProcess(command, 0, f"0 : {sensor} [3280x2464]")
+            if command[0] == "rpicam-still":
+                # Während der Belichtung muss der Livestream angehalten sein.
+                self.assertIsNotNone(self.camera.paused)
+                self.assertIsNone(self.camera.frame)
+                calls.append((int(command[command.index("--shutter") + 1]),
+                              float(command[command.index("--gain") + 1])))
+                Path(command[-1]).write_bytes(b"night")
+                return webcam.subprocess.CompletedProcess(command, 0)
+            return webcam.subprocess.CompletedProcess(command, 0, bytes([lumas.pop(0)]) * 10)
+
+        return calls, patch("webcam.subprocess.run", side_effect=run)
+
+    def test_night_mode_uses_adaptive_long_exposures(self):
+        config = self.service.get_config()
+        self.camera.frame = b"day"
+        # Hell genug: normales Livebild speichern, keine Langzeitbelichtung.
+        calls, fake = self.fake_camera_tools([200])
+        with fake:
+            self.assertTrue(self.service.capture_cycle(config))
+        self.assertEqual(calls, [])
+        self.assertFalse(self.service.night)
+        # Dunkel: Nacht beginnt. Erste Aufnahme (4 s) viel zu dunkel -> verworfen
+        # und wiederholt, begrenzt durch den Sensor (imx219: 11 s). Die zweite ist
+        # auch noch dunkel, wird aber behalten; das nächste Bild nutzt das Maximum.
+        calls, fake = self.fake_camera_tools([10, 2, 30])
+        with fake:
+            self.assertTrue(self.service.capture_cycle(config))
+        self.assertTrue(self.service.night)
+        self.assertEqual(calls, [(4_000_000, 1.0), (11_000_000, 5.82)])
+        self.assertEqual(self.service.night_exposure, 11_000_000 * 8)
+        self.assertEqual(len(self.service.list_images()), 2)  # Tagbild + bestes Nachtbild
+        self.assertIsNone(self.camera.paused)
+        self.assertEqual(self.service.night_status()["sensor_limit"], 11)
+        # Morgendämmerung: überbelichtet -> kürzer wiederholen; reicht eine kurze
+        # Belichtung, endet die Nacht (überbelichtete Bilder werden verworfen).
+        calls, fake = self.fake_camera_tools([255, 255])
+        with fake:
+            self.assertTrue(self.service.capture_cycle(config))
+        self.assertFalse(self.service.night)
+        self.assertEqual(calls, [(11_000_000, 8.0), (5_500_000, 1.0)])
+        self.assertEqual(len(self.service.list_images()), 2)
 
     def test_video_validates_range_and_generates_chronological_manifest(self):
         names = ["20260101T000002_000000Z.jpg", "20260101T000001_000000Z.jpg"]
@@ -185,6 +245,17 @@ class HTTPTests(unittest.TestCase):
             self.assertEqual(self.request("POST", "/api/config", body, {
                 "Content-Type": "application/json", **self.auth("falsch")})[0], 401)
         self.assertEqual(self.request("GET", "/admin", headers=self.auth())[0], 200)
+
+    def test_stream_is_locked_during_long_exposure(self):
+        self.service.camera.frame = b"jpeg"
+        self.service.camera.pause({"seconds": 30, "until": "2026-01-01T00:00:30+00:00"})
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status["exposure"]["seconds"], 30)
+        self.assertEqual(self.request("GET", "/stream.mjpg")[0], 503)
+        self.service.camera.resume()
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertIsNone(status["exposure"])
+        self.assertEqual(status["exposures"], 1)  # Seite erkennt auch verpasste Belichtungen
 
     def test_disabled_features_are_hidden(self):
         name = "20260101T000001_000000Z.jpg"

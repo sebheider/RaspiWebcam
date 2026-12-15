@@ -26,6 +26,21 @@
         <p id="camera-status" role="status"></p>
       </section>
       <section>
+        <h2>Nachtmodus (Langzeitbelichtung)</h2>
+        <p>Wird es dunkel, werden die Aufnahmen automatisch lang belichtet. Während
+          einer Belichtung ist das Livebild für Besucher gesperrt.</p>
+        <div class="controls">
+          <label><input id="night-mode" type="checkbox"> Nachtmodus automatisch aktivieren</label>
+          <label>Längste Belichtung in Sekunden
+            <input id="night-exposure" type="number" min="1" max="1000" required></label>
+          <label>Höchste Verstärkung
+            <input id="night-gain" type="number" min="1" max="16" required></label>
+          <label>Nacht unter Helligkeit (1–254)
+            <input id="night-threshold" type="number" min="1" max="254" required></label>
+        </div>
+        <p id="night-status" role="status"></p>
+      </section>
+      <section>
         <h2>Für Besucher sichtbar</h2>
         <!-- Jede Checkbox schaltet einen Bereich der Besucherseite ein/aus. -->
         <div class="options">
