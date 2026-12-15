@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RaspiWebcam</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header><h1>RaspiWebcam</h1><p>Kamera, Aufnahmen und Zeitraffer</p></header>
+  <main>
+    <section>
+      <h2>Livebild</h2>
+      <img id="live" class="live" src="/stream.mjpg" alt="Livebild der Kamera">
+      <p>Stream-URL: <a href="/stream.mjpg"><code id="stream-url"></code></a></p>
+      <p id="camera-status" role="status"></p>
+    </section>
+    <section>
+      <h2>Aufnahmen konfigurieren</h2>
+      <form id="config">
+        <label><input id="enabled" type="checkbox"> Automatische Aufnahmen aktivieren</label>
+        <label>Intervall in Sekunden <input id="interval" type="number" min="5" max="86400" required></label>
+        <label>Maximale Bildanzahl <input id="limit" type="number" min="1" max="100000" required></label>
+        <button>Speichern</button>
+      </form>
+      <p id="config-status" role="status"></p>
+    </section>
+    <section>
+      <h2>Historie</h2>
+      <p>Zeiten werden in deiner lokalen Zeitzone angezeigt. Bilder auswählen und ein Zeitraffervideo erstellen.</p>
+      <div class="controls">
+        <button id="refresh" type="button">Aktualisieren</button>
+        <button id="select-all" type="button">Alle auswählen</button>
+        <label>Bilder pro Sekunde <input id="fps" type="number" min="1" max="60" value="10"></label>
+        <button id="create" type="button">Zeitraffer erstellen</button>
+      </div>
+      <p id="video-status" role="status"></p>
+      <a id="video-link" href="/timelapse.mp4" hidden>Zeitraffer herunterladen / ansehen</a>
+      <div id="history" class="history"></div>
+    </section>
+  </main>
+</body>
+</html>
