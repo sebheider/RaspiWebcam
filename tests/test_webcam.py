@@ -1,3 +1,11 @@
+"""Automatische Tests für webcam.py.
+
+Kamera und ffmpeg werden dabei nur simuliert ("patch" ersetzt sie durch
+Attrappen), damit die Tests auch ohne Raspberry Pi laufen. Start mit:
+    python3 -m unittest discover -s tests -v
+"""
+import base64
+import datetime as dt
 import http.client
 import json
 from pathlib import Path
@@ -10,25 +18,41 @@ import webcam
 
 
 class ServiceTests(unittest.TestCase):
+    """Tests für Einstellungen, Aufnahmen und Videoerstellung (ohne Webserver)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.camera = webcam.Camera()
         self.service = webcam.Service(self.tmp.name, self.camera)
 
+    # Hilfsfunktion: vollständige Konfiguration mit einzelnen geänderten Werten.
+    def config(self, **changes):
+        return {**webcam.DEFAULTS, "features": dict(webcam.DEFAULTS["features"]), **changes}
+
     def test_configuration_persists_and_rejects_invalid_values(self):
-        config = {"enabled": False, "interval_seconds": 5, "max_images": 2}
+        config = self.config(enabled=False, interval_seconds=5, max_images=2,
+                             features={"live": False, "timeline": True, "export": False, "presets": True})
         self.service.set_config(config)
         self.assertEqual(webcam.Service(self.tmp.name, self.camera).config, config)
         for invalid in ({**config, "interval_seconds": True},
-                        {**config, "max_images": 0}, {**config, "extra": 1}):
+                        {**config, "max_images": 0}, {**config, "extra": 1},
+                        {**config, "features": {"live": True}},
+                        {**config, "features": {**config["features"], "live": 1}}):
             with self.assertRaises(ValueError):
                 self.service.set_config(invalid)
         self.assertEqual(self.service.config, config)
 
+    def test_old_configuration_gets_default_features(self):
+        (Path(self.tmp.name) / "config.json").write_text(
+            json.dumps({"enabled": False, "interval_seconds": 30, "max_images": 5}))
+        config = webcam.Service(self.tmp.name, self.camera).config
+        self.assertFalse(config["enabled"])
+        self.assertEqual(config["features"], webcam.DEFAULTS["features"])
+
     def test_capture_requires_frame_and_retains_newest(self):
         self.assertFalse(self.service.capture())
-        self.service.set_config({"enabled": True, "interval_seconds": 5, "max_images": 2})
+        self.service.set_config(self.config(interval_seconds=5, max_images=2))
         self.camera.frame = b"\xff\xd8test\xff\xd9"
         for _ in range(3):
             self.assertTrue(self.service.capture())
@@ -57,13 +81,19 @@ class ServiceTests(unittest.TestCase):
                 self.service.schedule()
         self.assertEqual(errors, ["disk error", None])
 
-    def test_video_validates_selection_and_generates_chronological_manifest(self):
+    def test_video_validates_range_and_generates_chronological_manifest(self):
         names = ["20260101T000002_000000Z.jpg", "20260101T000001_000000Z.jpg"]
-        for name in names:
+        for name in names + ["20260101T000005_000000Z.jpg"]:
             (self.service.images / name).write_bytes(b"jpeg")
-        for invalid in (["../config.json"], [], [names[0], names[0]]):
+        for start, end in (("x", "2026-01-01T00:00:03Z"), ("2026-01-01T00:00:03", "2026-01-01T00:00:04Z"),
+                           ("2026-01-01T00:00:03Z", "2026-01-01T00:00:00Z"),
+                           ("2026-01-01T00:00:03Z", "2026-01-01T00:00:04Z")):
             with self.assertRaises(ValueError):
-                self.service.make_video(invalid, 10)
+                self.service.make_video(start, end, 10)
+        self.assertEqual(self.service.images_between(webcam.parse_time("2026-01-01T00:00:00Z"),
+                                                     webcam.parse_time("2026-01-01T00:00:05Z")),
+                         sorted(names))
+        self.assertEqual(webcam.sample(list(range(10)), 4), [0, 3, 6, 9])
         self.service.video_lock.acquire()
         manifests = []
 
@@ -77,8 +107,35 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((self.service.directory / "timelapse.mp4").read_bytes(), b"video")
         self.assertEqual(self.service.video_status, "Video fertig")
 
+    def test_presets_render_once_per_period(self):
+        now = dt.datetime(2026, 3, 10, 12).astimezone()
+        ranges = {key: (start, end) for key, _, start, end in webcam.preset_ranges(now)}
+        start, end = ranges["yesterday"]
+        self.assertEqual(end - start, dt.timedelta(days=1))
+        inside = webcam.image_name(start + dt.timedelta(hours=1))
+        (self.service.images / inside).write_bytes(b"jpeg")
+        (self.service.images / webcam.image_name(end + dt.timedelta(hours=1))).write_bytes(b"jpeg")
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append(Path(command[command.index("-i") + 1]).read_text())
+            Path(command[-1]).write_bytes(b"video")
+
+        with patch("webcam.subprocess.run", side_effect=run):
+            self.service.update_presets(now)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(all(inside in manifest and manifest.count("file") == 2 for manifest in calls))
+            self.service.update_presets(now)
+            self.assertEqual(len(calls), 3)
+            self.service.set_config(self.config(preset_fps=20))
+            self.service.update_presets(now)
+            self.assertEqual(len(calls), 6)
+        self.assertEqual((self.service.presets / "yesterday.mp4").read_bytes(), b"video")
+
 
 class HTTPTests(unittest.TestCase):
+    """Tests über echte HTTP-Anfragen an einen Testserver auf einem freien Port."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -97,18 +154,54 @@ class HTTPTests(unittest.TestCase):
         response = conn.getresponse()
         return response.status, response.read()
 
+    # Erzeugt die Anmeldedaten, die ein Browser nach der Passworteingabe mitschickt.
+    def auth(self, password="geheim"):
+        token = base64.b64encode(f"admin:{password}".encode()).decode()
+        return {"Authorization": f"Basic {token}"}
+
     def test_http_routes_and_origin_protection(self):
+        (self.service.directory / "admin.json").write_text(json.dumps({"password": "geheim"}))
         self.assertEqual(self.request("GET", "/")[0], 200)
         self.assertEqual(self.request("GET", "/stream.mjpg")[0], 503)
         self.assertEqual(self.request("GET", "/images/../config.json")[0], 404)
-        config = json.dumps({"enabled": False, "interval_seconds": 30, "max_images": 3})
-        headers = {"Content-Type": "application/json", "Origin": "https://evil.example"}
-        self.assertEqual(self.request("POST", "/api/config", config, headers)[0], 403)
+        config = {**webcam.DEFAULTS, "enabled": False, "interval_seconds": 30, "max_images": 3}
+        headers = {"Content-Type": "application/json", "Origin": "https://evil.example", **self.auth()}
+        self.assertEqual(self.request("POST", "/api/config", json.dumps(config), headers)[0], 403)
         headers.pop("Origin")
-        self.assertEqual(self.request("POST", "/api/config", config, headers)[0], 200)
-        status, body = self.request("GET", "/api/status")
+        self.assertEqual(self.request("POST", "/api/config", json.dumps(config), headers)[0], 200)
+        status, body = self.request("GET", "/api/config", headers=self.auth())
         self.assertEqual(status, 200)
         self.assertFalse(json.loads(body)["config"]["enabled"])
+        self.assertNotIn("config", json.loads(self.request("GET", "/api/status")[1]))
+
+    def test_admin_requires_configured_password(self):
+        self.assertEqual(self.request("GET", "/admin")[0], 503)
+        (self.service.directory / "admin.json").write_text(json.dumps({"password": "geheim"}))
+        self.assertEqual(self.request("GET", "/admin")[0], 401)
+        self.assertEqual(self.request("GET", "/api/config")[0], 401)
+        with patch("webcam.time.sleep"):
+            self.assertEqual(self.request("GET", "/admin", headers=self.auth("falsch"))[0], 401)
+            body = json.dumps(webcam.DEFAULTS)
+            self.assertEqual(self.request("POST", "/api/config", body, {
+                "Content-Type": "application/json", **self.auth("falsch")})[0], 401)
+        self.assertEqual(self.request("GET", "/admin", headers=self.auth())[0], 200)
+
+    def test_disabled_features_are_hidden(self):
+        name = "20260101T000001_000000Z.jpg"
+        (self.service.images / name).write_bytes(b"jpeg")
+        (self.service.directory / "timelapse.mp4").write_bytes(b"video")
+        (self.service.presets / "yesterday.mp4").write_bytes(b"video")
+        paths = ["/api/images", f"/images/{name}", "/timelapse.mp4", "/videos/yesterday.mp4"]
+        for path in paths:
+            self.assertEqual(self.request("GET", path)[0], 200, path)
+        self.service.set_config({**webcam.DEFAULTS, "features": dict.fromkeys(webcam.FEATURES, False)})
+        for path in paths + ["/stream.mjpg"]:
+            self.assertEqual(self.request("GET", path)[0], 404, path)
+        export = json.dumps({"start": "2026-01-01T00:00:00Z", "end": "2026-01-02T00:00:00Z", "fps": 5})
+        self.assertEqual(self.request("POST", "/api/timelapse", export,
+                                      {"Content-Type": "application/json"})[0], 404)
+        status = json.loads(self.request("GET", "/api/status")[1])
+        self.assertEqual(status, {"features": dict.fromkeys(webcam.FEATURES, False)})
 
 
 if __name__ == "__main__":

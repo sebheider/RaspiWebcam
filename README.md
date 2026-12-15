@@ -1,14 +1,17 @@
 # RaspiWebcam
 
 Eine schlanke Webcam für Raspberry Pi OS mit Livebild, zeitgesteuerten
-Einzelbildern, chronologischer Historie und Zeitraffer-Export. Der Kameraprozess
+Einzelbildern, Zeitstrahl, Zeitraffer-Export und automatisch erstellten Videos
+(Gestern, Letzte 7 Tage, Letzte 30 Tage). Welche Bereiche Besucher sehen, wird
+auf einer passwortgeschützten Konfigurationsseite festgelegt. Der Kameraprozess
 liefert einen gemeinsamen MJPEG-Stream; im Arbeitsspeicher wird nur das neueste
 Bild vorgehalten. Python benötigt keine zusätzlichen Pakete.
 
 ## Ansichten
 
-Die Screenshots zeigen die Anwendung ohne angeschlossene Kamera:
-[Desktop](docs/screenshots/desktop.png) · [Mobil](docs/screenshots/mobil.png).
+[Besucherseite](docs/screenshots/desktop.png) (simulierte Kamera) ·
+[Konfiguration](docs/screenshots/konfiguration.png) ·
+[Mobil](docs/screenshots/mobil.png) (ältere Version ohne Kamera).
 
 ## Voraussetzungen
 
@@ -48,30 +51,62 @@ python3 webcam.py --host 0.0.0.0 --port 8000 --data-dir /pfad/zum/datenspeicher
 Auf anderen Geräten die IP-Adresse des Pi statt `0.0.0.0` verwenden. Der
 Prozess muss den Datenspeicher beschreiben können. Beenden mit `Strg+C`.
 
-**Sicherheit:** Die Anwendung bietet weder Anmeldung noch TLS. Nur lokal oder
+## Konfigurationsseite und Passwort
+
+Die Einstellungen liegen unter `http://<pi>:8000/admin` (Link „Konfiguration“
+unten auf der Besucherseite). Die Seite ist erst nutzbar, wenn ein Passwort in
+der Datei `data/admin.json` hinterlegt ist:
+
+```json
+{"username": "admin", "password": "ein-langes-geheimes-passwort"}
+```
+
+`username` ist optional (Standard `admin`). Ein anderer Speicherort lässt sich
+mit `--admin-file /pfad/admin.json` angeben. Die Datei wird bei jeder Anmeldung
+neu gelesen; Passwortänderungen gelten sofort. Ohne gültige Datei bleibt die
+Konfiguration gesperrt. Die Datei sollte nur für den Benutzer lesbar sein, unter
+dem die Anwendung läuft (`chmod 600 data/admin.json`).
+
+Auf der Konfigurationsseite lässt sich festlegen, welche Bereiche Besucher sehen:
+
+1. **Livebild** – laufender Kamerastrom
+2. **Zeitstrahl** – per Schieberegler durch gespeicherte Bilder blättern
+3. **Videoexport** – Besucher erstellen ein Zeitraffervideo aus einem
+   selbst gewählten Zeitraum
+4. **Fertige Videos** – automatisch erstellte Zeitraffer für „Gestern“,
+   „Letzte 7 Tage“ und „Letzte 30 Tage“ (Bildrate einstellbar)
+
+Ausgeblendete Bereiche sind auch serverseitig gesperrt (HTTP 404), nicht nur
+unsichtbar. Standardmäßig sind alle Bereiche sichtbar; bestehende
+Konfigurationen älterer Versionen werden automatisch ergänzt.
+
+**Sicherheit:** Die Anmeldung nutzt HTTP-Basic-Auth ohne Verschlüsselung (kein
+TLS); das Passwort wird im lokalen Netz daher lesbar übertragen. Nur lokal oder
 in einem vertrauenswürdigen, durch Firewall geschützten Netz betreiben; nicht
-direkt im Internet veröffentlichen. Für externen Zugriff einen entsprechend
-abgesicherten Zugang mit Authentifizierung und TLS vorschalten. Jeder berechtigte
-Netzwerknutzer kann sonst Bilder ansehen und Einstellungen ändern.
+direkt im Internet veröffentlichen. Für externen Zugriff einen abgesicherten
+Zugang mit TLS (z. B. Reverse-Proxy oder VPN) vorschalten. Freigegebene Bereiche
+der Besucherseite sind ohne Anmeldung für jeden im Netz erreichbar.
 
 ## Bedienung
 
-1. Auf der Weboberfläche automatische Aufnahmen aktivieren und Intervall
+1. Auf der Konfigurationsseite automatische Aufnahmen aktivieren und Intervall
    (5–86400 Sekunden) sowie maximale Bildanzahl einstellen. Das erste Bild wird
    beim Start bzw. nach einer Einstellungsänderung aufgenommen, sofern die
    Kamera bereits ein Bild liefert; danach gilt das eingestellte Intervall.
-2. Unter „Historie“ erscheinen die Bilder absteigend nach Aufnahmezeit. Ein
+2. Im „Zeitstrahl“ mit Regler oder Pfeiltasten durch die Bilder blättern. Ein
    Klick öffnet das Original; mit „Aktualisieren“ werden neue Aufnahmen geladen.
    Die Anzeige verwendet die lokale Zeitzone des Browsers.
-3. Gewünschte Bilder markieren, Bildrate (1–60 Bilder/s) eingeben und
-   „Zeitraffer erstellen“ wählen. Das Ergebnis wird chronologisch sortiert und
-   kann nach Abschluss über den angezeigten Link geöffnet werden. Es wird jeweils
-   nur ein Video gleichzeitig erstellt; ein erfolgreicher Export ersetzt den
-   vorherigen. Bei laufender Aufnahme kann die Aufbewahrungsgrenze ältere Bilder
-   löschen; fehlen ausgewählte Bilder beim Export, muss die Auswahl erneuert werden.
+3. Unter „Video exportieren“ Beginn und Ende (einschließlich) sowie die Bildrate
+   (1–60 Bilder/s) wählen und „Zeitraffer erstellen“ klicken. Mit „Als Beginn/
+   Ende für Export“ lässt sich das Zeitstrahl-Bild übernehmen. Liegen mehr als
+   10 000 Bilder im Zeitraum, wird gleichmäßig ausgedünnt. Es wird jeweils nur
+   ein Export gleichzeitig erstellt; ein erfolgreicher Export ersetzt den vorherigen.
+4. „Fertige Zeitraffer“ werden einmal täglich nach Mitternacht (Ortszeit des Pi)
+   für vollständige Kalendertage neu erstellt (höchstens 1800 Bilder je Video).
+   Alle Videos werden nacheinander berechnet, um den Pi nicht zu überlasten.
 
-Standardmäßig liegen Konfiguration, JPEG-Dateien und `timelapse.mp4` im Ordner
-`data/`. Die Bilddateinamen enthalten die Aufnahmezeit in UTC. Nach jeder
+Standardmäßig liegen Konfiguration, Passwortdatei, JPEG-Dateien (`images/`),
+`timelapse.mp4` und die fertigen Videos (`presets/`) im Ordner `data/`. Die Bilddateinamen enthalten die Aufnahmezeit in UTC. Nach jeder
 Aufnahme werden die ältesten Bilder über der eingestellten Grenze gelöscht.
 Ein niedrigeres Limit wird daher bei der nächsten erfolgreichen Aufnahme
 wirksam. Es gibt keine automatische Größenbegrenzung für das Video oder
@@ -89,8 +124,11 @@ Prüfe bei Problemen Kameraverbindung, Berechtigungen,
 ## Entwicklung und Tests
 
 `webcam.py` enthält den austauschbaren Kameradienst, die Speicherung und die
-HTTP-API; `static/` enthält die Oberfläche. Die API stellt `/api/status`,
-`/api/images`, `/api/config` und `/api/timelapse` bereit. Neue Kameraquellen
+HTTP-API; `static/` enthält Besucherseite (`index.html`, `app.js`) und
+Konfigurationsseite (`admin.html`, `admin.js`). Die API stellt `/api/status`,
+`/api/images`, `/api/config` (nur mit Anmeldung) und `/api/timelapse` bereit;
+fertige Videos liegen unter `/videos/<name>.mp4`. Der Code ist ausführlich auf
+Deutsch kommentiert. Neue Kameraquellen
 können ein aktuelles JPEG über die `Camera`-Schnittstelle bereitstellen.
 
 ```sh
@@ -102,5 +140,9 @@ einem Raspberry Pi mit angeschlossener Kamera und installiertem ffmpeg.
 
 ## Änderungshistorie
 
+- Sichtbarkeit von Livebild, Zeitstrahl, Export und fertigen Videos
+  konfigurierbar; passwortgeschützte Konfigurationsseite (`data/admin.json`);
+  Export über Zeitraum statt Einzelauswahl; automatische Videos für Gestern,
+  letzte 7 und 30 Tage; ausführliche Code-Kommentare.
 - Erste Version: gemeinsamer Live-MJPEG-Stream, konfigurierbare Aufnahmen mit
   Aufbewahrungsgrenze, Historie, Zeitraffer-Export und Weboberfläche.

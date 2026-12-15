@@ -1,0 +1,48 @@
+<!doctype html>
+<!--
+  Konfigurationsseite der RaspiWebcam (Adresse: /admin).
+  Der Server liefert diese Seite nur nach Eingabe von Benutzername und
+  Passwort aus (hinterlegt in data/admin.json, siehe README).
+-->
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RaspiWebcam – Konfiguration</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <header><h1>Konfiguration</h1><p>Aufnahmen und sichtbare Bereiche der Besucherseite</p></header>
+  <main>
+    <form id="config">
+      <section>
+        <h2>Aufnahmen</h2>
+        <div class="controls">
+          <label><input id="enabled" type="checkbox"> Automatische Aufnahmen aktivieren</label>
+          <label>Intervall in Sekunden <input id="interval" type="number" min="5" max="86400" required></label>
+          <label>Maximale Bildanzahl <input id="limit" type="number" min="1" max="100000" required></label>
+        </div>
+        <p id="camera-status" role="status"></p>
+      </section>
+      <section>
+        <h2>Für Besucher sichtbar</h2>
+        <!-- Jede Checkbox schaltet einen Bereich der Besucherseite ein/aus. -->
+        <div class="options">
+          <label><input id="feature-live" type="checkbox"> Livebild</label>
+          <label><input id="feature-timeline" type="checkbox"> Zeitstrahl mit historischen Bildern</label>
+          <label><input id="feature-export" type="checkbox"> Videoexport aus historischen Bildern</label>
+          <label><input id="feature-presets" type="checkbox"> Fertige Videos (Gestern, Letzte 7 Tage, Letzte 30 Tage)</label>
+          <label>Bilder pro Sekunde der fertigen Videos
+            <input id="preset-fps" type="number" min="1" max="60" required></label>
+        </div>
+      </section>
+      <div class="controls">
+        <button>Speichern</button>
+        <a href="/">Zur Besucherseite</a>
+      </div>
+      <p id="config-status" role="status"></p>
+    </form>
+  </main>
+</body>
+</html>
